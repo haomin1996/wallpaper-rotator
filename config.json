@@ -1,0 +1,9 @@
+{
+  "interval_minutes": 60,
+  "tags": ["landscape", "nature"],
+  "width": 3840,
+  "height": 2160,
+  "cache_size": 20,
+  "use_official_api": false,
+  "unsplash_access_key": null
+}

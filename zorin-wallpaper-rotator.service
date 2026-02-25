@@ -1,0 +1,15 @@
+[Unit]
+Description=Zorin Wallpaper Rotator
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/haomin/wallpaper/.venv/bin/zorin-wallpaper-rotator daemon
+Restart=on-failure
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+
+[Install]
+WantedBy=default.target
