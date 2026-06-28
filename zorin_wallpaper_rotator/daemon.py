@@ -131,6 +131,7 @@ class WallpaperDaemon:
 
             self.state.last_path = str(path)
             self.state.last_sha = sha
+            self.state.last_photo_id = photo_id
             self.state.history = (self.state.history + [sha])[-20:]
             if photo_id:
                 self.state.photo_ids = (self.state.photo_ids + [photo_id])[-50:]
@@ -157,11 +158,13 @@ class WallpaperDaemon:
             return None
 
         # Filter to favorites whose files still exist and are not blacklisted
-        blacklist_set = set(self.state.blacklist)
+        blacklist_shas = set(self.state.blacklist)
+        blacklist_pids = set(self.state.blacklisted_photo_ids)
         eligible = [
             fav
             for fav in self.state.favorites
-            if fav.get("sha") not in blacklist_set
+            if fav.get("sha") not in blacklist_shas
+            and fav.get("photo_id") not in blacklist_pids
         ]
         if not eligible:
             return None
@@ -204,7 +207,8 @@ class WallpaperDaemon:
     async def download_unique(self) -> tuple[Path, str, Optional[str]]:
         assert self.session is not None
 
-        blacklist_set = set(self.state.blacklist)
+        blacklist_shas = set(self.state.blacklist)
+        blacklist_pids = set(self.state.blacklisted_photo_ids)
 
         attempts = 0
         while attempts < 5:
@@ -219,8 +223,12 @@ class WallpaperDaemon:
                 self.logger.info("Duplicate image detected; retrying")
                 await asyncio.sleep(0)
                 continue
-            if sha in blacklist_set:
-                self.logger.info("Blacklisted image detected; retrying")
+            if sha in blacklist_shas:
+                self.logger.info("Blacklisted image (SHA) detected; retrying")
+                await asyncio.sleep(0)
+                continue
+            if photo_id and photo_id in blacklist_pids:
+                self.logger.info("Blacklisted photo (ID) detected; retrying")
                 await asyncio.sleep(0)
                 continue
 
@@ -310,6 +318,7 @@ class WallpaperDaemon:
             {
                 "sha": sha,
                 "filepath": last_path,
+                "photo_id": self.state.last_photo_id or "",
                 "added_at": datetime.now(timezone.utc).isoformat(),
             }
         )
@@ -325,15 +334,20 @@ class WallpaperDaemon:
             await self._send(writer, ok=False, message="No current wallpaper to downvote")
             return
 
-        # Add to blacklist
+        # Add SHA to blacklist
         if sha not in self.state.blacklist:
             self.state.blacklist.append(sha)
+
+        # Also blacklist photo_id (catches same photo served at different sizes)
+        photo_id = self.state.last_photo_id
+        if photo_id and photo_id not in self.state.blacklisted_photo_ids:
+            self.state.blacklisted_photo_ids.append(photo_id)
 
         # Remove from favorites if present
         self.state.favorites = [fav for fav in self.state.favorites if fav.get("sha") != sha]
 
         save_state(self.state)
-        self.logger.info("Downvoted wallpaper: %s", sha[:12])
+        self.logger.info("Downvoted wallpaper: %s (photo_id=%s)", sha[:12], photo_id or "none")
 
         # Trigger next wallpaper immediately
         try:
@@ -357,6 +371,7 @@ class WallpaperDaemon:
             "next_run": self.state.next_run,
             "last_path": self.state.last_path,
             "last_sha": self.state.last_sha[:16] if self.state.last_sha else None,
+            "last_photo_id": self.state.last_photo_id,
             "favorites_count": len(self.state.favorites),
             "blacklist_count": len(self.state.blacklist),
         }

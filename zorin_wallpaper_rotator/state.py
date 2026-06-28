@@ -15,7 +15,9 @@ class State:
     photo_ids: List[str] = field(default_factory=list)
     last_path: Optional[str] = None
     last_sha: Optional[str] = None
+    last_photo_id: Optional[str] = None
     blacklist: List[str] = field(default_factory=list)
+    blacklisted_photo_ids: List[str] = field(default_factory=list)
     favorites: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -26,7 +28,9 @@ class State:
             "photo_ids": self.photo_ids,
             "last_path": self.last_path,
             "last_sha": self.last_sha,
+            "last_photo_id": self.last_photo_id,
             "blacklist": self.blacklist,
+            "blacklisted_photo_ids": self.blacklisted_photo_ids,
             "favorites": self.favorites,
         }
 
@@ -54,7 +58,9 @@ def load_state(path: Optional[Path] = None) -> State:
         photo_ids=list(data.get("photo_ids", [])),
         last_path=data.get("last_path"),
         last_sha=data.get("last_sha"),
+        last_photo_id=data.get("last_photo_id"),
         blacklist=list(data.get("blacklist", [])),
+        blacklisted_photo_ids=list(data.get("blacklisted_photo_ids", [])),
         favorites=list(data.get("favorites", [])),
     )
 
