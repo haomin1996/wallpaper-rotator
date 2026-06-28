@@ -13,7 +13,7 @@ authors = [{name = "Zorin Wallpaper Rotator"}]
 dependencies = ["aiohttp>=3.8"]
 
 [project.optional-dependencies]
-tray = ["pystray>=0.19", "Pillow>=10.0"]
+tray = ["Pillow>=10.0"]
 
 [project.scripts]
 zorin-wallpaper-rotator = "zorin_wallpaper_rotator.cli:main"

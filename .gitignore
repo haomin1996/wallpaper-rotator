@@ -1,4 +1,6 @@
 .venv/
+.venv-tray/
+.local-gir/
 .pytest_cache/
 __pycache__/
 *.pyc
@@ -7,3 +9,4 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+=3.8

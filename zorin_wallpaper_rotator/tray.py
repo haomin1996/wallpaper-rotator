@@ -1,31 +1,45 @@
 """System tray companion for wallpaper upvote/downvote and control.
 
-This runs as a separate process alongside the daemon and communicates
-over the same Unix socket the CLI uses.
+Uses AyatanaAppIndicator3 (D-Bus StatusNotifierItem protocol) directly.
+Works with Zorin OS's AppIndicators GNOME Shell extension.
+
+Needs:
+  - PyGObject (python3-gi) with Gtk 3.0
+  - AyatanaAppIndicator3 typelib (gir1.2-ayatanaappindicator3-0.1)
+  - Pillow (python3-pil) for the icon
+
+Run from the system Python or a venv with system-site-packages.
 """
 
 import json
 import logging
 import os
 import socket
-import threading
-import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from .daemon import SOCKET_PATH
-
 log = logging.getLogger("zorin_wallpaper_rotator.tray")
 
+SOCKET_PATH = (
+    Path.home()
+    / ".local"
+    / "state"
+    / "zorin-wallpaper-rotator"
+    / "control.sock"
+)
 
-def _send_command(command: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+
+# ---------------------------------------------------------------------------
+# Daemon socket communication
+# ---------------------------------------------------------------------------
+
+def _send_command(command: str) -> Dict[str, Any]:
     """Send a JSON command to the daemon over the Unix socket."""
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(3)
         sock.connect(str(SOCKET_PATH))
-        msg = json.dumps({"cmd": command, **(payload or {})}) + "\n"
+        msg = json.dumps({"cmd": command}) + "\n"
         sock.sendall(msg.encode("utf-8"))
         chunks = []
         while True:
@@ -43,159 +57,184 @@ def _send_command(command: str, payload: Optional[Dict[str, Any]] = None) -> Dic
         return {}
 
 
-class TrayApp:
-    """System tray icon for wallpaper control.
+# ---------------------------------------------------------------------------
+# Tray application
+# ---------------------------------------------------------------------------
 
-    Requires pystray and Pillow.  If import fails, emits a clear error.
-    """
+class TrayApp:
+    """AppIndicator-based tray icon for wallpaper control."""
 
     def __init__(self) -> None:
+        # Ensure Gtk + AppIndicator are available
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import Gtk, GLib
+        from gi.repository import AyatanaAppIndicator3
+        self.Gtk = Gtk
+        self.GLib = GLib
+        self.AyatanaAppIndicator3 = AyatanaAppIndicator3
+
         self._status: Dict[str, Any] = {}
-        self._lock = threading.Lock()
-        self._run_event = threading.Event()
-        self._poll_thread: Optional[threading.Thread] = None
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
 
     def run(self) -> None:
+        indicator = self._create_indicator()
+        self._menu = self._build_menu()
+        indicator.set_menu(self._menu)
+        self._poll_status()  # safe now: menu items exist
+
+        # Poll status every 5 seconds
+        self.GLib.timeout_add_seconds(5, self._poll_callback)
+
+        self.Gtk.main()
+
+    # ------------------------------------------------------------------
+    # AppIndicator
+    # ------------------------------------------------------------------
+
+    def _create_indicator(self):
+        """Create the AyatanaAppIndicator and set its icon."""
+        indicator = self.AyatanaAppIndicator3.Indicator.new(
+            "zorin-wallpaper-rotator",
+            self._get_icon_path(),
+            self.AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
+        )
+        indicator.set_status(self.AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
+        return indicator
+
+    def _get_icon_path(self) -> str:
+        """Return a path to the icon PNG or an icon name.
+
+        We generate a small icon image at startup so the indicator has
+        something to show even if Pillow happens to not be installed
+        (fallback: use a built-in icon name).
+        """
         try:
-            import pystray
-            from PIL import Image, ImageDraw, ImageFont
-        except ImportError as exc:
-            msg = (
-                f"Cannot start tray: missing dependency ({exc}).\n"
-                "Install with: uv pip install 'zorin-wallpaper-rotator[tray]'"
-            )
-            print(msg)
-            log.error(msg)
-            raise SystemExit(1) from exc
+            from PIL import Image, ImageDraw
+            from io import BytesIO
+        except ImportError:
+            log.warning("Pillow not available; using fallback icon name")
+            return "computer"
 
-        self._poll_status()
-        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._poll_thread.start()
+        icon_dir = Path.home() / ".local" / "share" / "zorin-wallpaper-rotator"
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        icon_path = icon_dir / "tray-icon.png"
 
-        icon_image = self._create_default_icon()
+        # Only regenerate if it doesn't already exist
+        if icon_path.exists():
+            return str(icon_path)
 
-        def _build_menu() -> pystray.Menu:
-            with self._lock:
-                s = self._status
-            paused = s.get("paused", False)
-            last_path = s.get("last_path")
-            fav_count = s.get("favorites_count", 0)
-            bl_count = s.get("blacklist_count", 0)
-
-            # Build status label
-            if last_path:
-                fname = Path(last_path).name
-                if len(fname) > 40:
-                    fname = fname[:37] + "..."
-                status_text = f"🖼 {fname}"
-            else:
-                status_text = "🖼 No wallpaper yet"
-
-            pause_label = "▶ Resume" if paused else "⏸ Pause"
-
-            return pystray.Menu(
-                pystray.MenuItem(status_text, None, enabled=False),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem(
-                    f"👍 Upvote ({fav_count})",
-                    self._upvote,
-                    default=False,
-                ),
-                pystray.MenuItem("👎 Downvote", self._downvote),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("⏭ Next", self._next),
-                pystray.MenuItem(pause_label, self._toggle_pause),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("❌ Quit", self._quit),
-            )
-
-        icon = pystray.Icon("zorin-wallpaper-rotator", icon_image, "Wallpaper Rotator")
-        icon.menu = _build_menu
-
-        def _on_clicked(icon_ptr, item_ptr) -> None:
-            # pystray calls the item's action directly; this is a no-op fallback
-            pass
-
-        icon.run(pystray.MenuItem("", _on_clicked))
+        img = Image.new("RGBA", (22, 22), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        # Blue circle background
+        draw.ellipse([1, 1, 21, 21], fill=(80, 140, 220, 255))
+        # Mountain silhouette
+        draw.polygon([(3, 17), (8, 7), (13, 17)], fill=(255, 255, 255, 200))
+        draw.polygon([(10, 17), (15, 5), (20, 17)], fill=(255, 255, 255, 180))
+        # Sun
+        draw.ellipse([16, 4, 20, 8], fill=(255, 220, 80, 220))
+        img.save(icon_path, format="PNG")
+        log.info("Tray icon saved to %s", icon_path)
+        return str(icon_path)
 
     # ------------------------------------------------------------------
-    # Menu actions
+    # Menu
     # ------------------------------------------------------------------
 
-    def _upvote(self) -> None:
-        resp = _send_command("upvote")
-        if resp.get("ok"):
-            log.info("Upvoted current wallpaper")
-        else:
-            log.warning("Upvote failed: %s", resp.get("message"))
+    def _build_menu(self) -> Any:  # Gtk.Menu
+        menu = self.Gtk.Menu()
+
+        # Status label (disabled)
+        status_item = self.Gtk.MenuItem(label="Wallpaper Rotator")
+        status_item.set_sensitive(False)
+        menu.append(status_item)
+        menu.append(self.Gtk.SeparatorMenuItem())
+
+        # Upvote
+        self._upvote_item = self.Gtk.MenuItem(label="👍 Upvote (0)")
+        self._upvote_item.connect("activate", lambda _w: self._do_upvote())
+        menu.append(self._upvote_item)
+
+        # Downvote
+        self._downvote_item = self.Gtk.MenuItem(label="👎 Downvote")
+        self._downvote_item.connect("activate", lambda _w: self._do_downvote())
+        menu.append(self._downvote_item)
+
+        menu.append(self.Gtk.SeparatorMenuItem())
+
+        # Next wallpaper
+        self._next_item = self.Gtk.MenuItem(label="⏭ Next")
+        self._next_item.connect("activate", lambda _w: self._do_next())
+        menu.append(self._next_item)
+
+        # Pause / Resume toggle
+        self._pause_item = self.Gtk.MenuItem(label="⏸ Pause")
+        self._pause_item.connect("activate", lambda _w: self._do_toggle_pause())
+        menu.append(self._pause_item)
+
+        menu.append(self.Gtk.SeparatorMenuItem())
+
+        # Quit
+        quit_item = self.Gtk.MenuItem(label="❌ Quit")
+        quit_item.connect("activate", lambda _w: self._quit())
+        menu.append(quit_item)
+
+        menu.show_all()
+        return menu
+
+    def _refresh_menu_labels(self) -> None:
+        """Update dynamic menu labels from latest status."""
+        if not hasattr(self, "_upvote_item"):
+            return
+        s = self._status
+        fav_count = s.get("favorites_count", 0)
+        paused = s.get("paused", False)
+        self._upvote_item.set_label(f"👍 Upvote ({fav_count})")
+        pause_label = "▶ Resume" if paused else "⏸ Pause"
+        self._pause_item.set_label(pause_label)
+
+    # ------------------------------------------------------------------
+    # Action handlers
+    # ------------------------------------------------------------------
+
+    def _do_upvote(self) -> None:
+        _send_command("upvote")
         self._poll_status()
 
-    def _downvote(self) -> None:
-        resp = _send_command("downvote")
-        if resp.get("ok"):
-            log.info("Downvoted current wallpaper, skipping to next")
-        else:
-            log.warning("Downvote failed: %s", resp.get("message"))
+    def _do_downvote(self) -> None:
+        _send_command("downvote")
         self._poll_status()
 
-    def _next(self) -> None:
-        resp = _send_command("next")
-        if resp.get("ok"):
-            log.info("Skipped to next wallpaper")
-        else:
-            log.warning("Next failed: %s", resp.get("message"))
+    def _do_next(self) -> None:
+        _send_command("next")
         self._poll_status()
 
-    def _toggle_pause(self) -> None:
-        with self._lock:
-            paused = self._status.get("paused", False)
-        cmd = "resume" if paused else "pause"
-        resp = _send_command(cmd)
-        if resp.get("ok"):
-            log.info("Toggled pause: %s", resp.get("message"))
-        else:
-            log.warning("Toggle failed: %s", resp.get("message"))
+    def _do_toggle_pause(self) -> None:
+        paused = self._status.get("paused", False)
+        _send_command("resume" if paused else "pause")
         self._poll_status()
 
     def _quit(self) -> None:
-        os._exit(0)
+        self.Gtk.main_quit()
 
     # ------------------------------------------------------------------
     # Polling
     # ------------------------------------------------------------------
 
-    def _poll_loop(self) -> None:
-        while not self._run_event.is_set():
-            self._poll_status()
-            self._run_event.wait(timeout=5)
+    def _poll_callback(self) -> bool:
+        """GLib timeout callback — returns True to keep ticking."""
+        self._poll_status()
+        return True
 
     def _poll_status(self) -> None:
         resp = _send_command("status")
         if resp.get("ok") and "state" in resp:
-            with self._lock:
-                self._status = resp["state"]
-
-    # ------------------------------------------------------------------
-    # Icon
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _create_default_icon():
-        """Create a simple 64x64 icon with a mountain/wallpaper motif."""
-        from PIL import Image, ImageDraw
-
-        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-
-        # Background circle
-        draw.ellipse([2, 2, 62, 62], fill=(80, 140, 220, 255))
-        # Simplified mountain shape
-        draw.polygon([(10, 50), (25, 20), (40, 50)], fill=(255, 255, 255, 200))
-        draw.polygon([(30, 50), (45, 15), (55, 50)], fill=(255, 255, 255, 180))
-        # Sun
-        draw.ellipse([42, 8, 56, 22], fill=(255, 220, 80, 220))
-
-        return img
+            self._status = resp["state"]
+            self._refresh_menu_labels()
 
 
 def run_tray() -> None:

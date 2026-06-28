@@ -56,22 +56,31 @@ systemctl --user status zorin-wallpaper-rotator
 
 ## Deploy the tray icon (optional widget)
 
-After the daemon is running, deploy the tray companion:
+The tray icon uses the Ayatana AppIndicator protocol (D-Bus StatusNotifierItem),
+compatible with Zorin OS's built-in AppIndicators GNOME Shell extension.
+
+### System dependencies
+
+Install these system packages (required for the tray):
 
 ```bash
+sudo apt install python3-gi python3-pil gir1.2-ayatanaappindicator3-0.1
+```
+
+### Deploy
+
+```bash
+# Copy the service unit
 cp zorin-wallpaper-rotator-tray.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now zorin-wallpaper-rotator-tray
 ```
 
-> **Note on display**: The tray icon needs `DISPLAY` set correctly. Check
-> your display number with `echo $DISPLAY` (typically `:0` or `:1`). If the
-> unit's `DISPLAY=:1` doesn't match your system, edit:
-> ```bash
-> systemctl --user edit zorin-wallpaper-rotator-tray
-> ```
-> and override `Environment=DISPLAY=:0` (or whatever yours is).
->
+> **Note**: The tray companion is designed to run from a **Python 3.12 venv
+> with `--system-site-packages`** (to access gi/PyGObject). See
+> `pyproject.toml` for details. The unit file references
+> `.venv-tray` — if your setup differs, adjust `ExecStart` accordingly.
+
 > **Tip**: If you prefer not to run it as a systemd service, add
 > `zorin-wallpaper-rotator tray` to your desktop environment's startup
 > applications instead.

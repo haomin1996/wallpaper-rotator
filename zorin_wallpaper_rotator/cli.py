@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .config import config_path, load_config, write_default_config
-from .daemon import run as run_daemon
 
 SERVICE_NAME = "zorin-wallpaper-rotator.service"
 SOCKET_PATH = Path.home() / ".local" / "state" / "zorin-wallpaper-rotator" / "control.sock"
@@ -32,6 +31,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "daemon":
+        from .daemon import run as run_daemon
         run_daemon()
         return
 
