@@ -64,6 +64,14 @@ systemctl --user daemon-reload
 systemctl --user enable --now zorin-wallpaper-rotator-tray
 ```
 
+> **Note on display**: The tray icon needs `DISPLAY` set correctly. Check
+> your display number with `echo $DISPLAY` (typically `:0` or `:1`). If the
+> unit's `DISPLAY=:1` doesn't match your system, edit:
+> ```bash
+> systemctl --user edit zorin-wallpaper-rotator-tray
+> ```
+> and override `Environment=DISPLAY=:0` (or whatever yours is).
+>
 > **Tip**: If you prefer not to run it as a systemd service, add
 > `zorin-wallpaper-rotator tray` to your desktop environment's startup
 > applications instead.
