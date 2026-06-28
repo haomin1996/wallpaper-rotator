@@ -4,11 +4,12 @@ import hashlib
 import json
 import logging
 import os
+import random
 import signal
 import socket
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 import aiohttp
 
@@ -109,11 +110,27 @@ class WallpaperDaemon:
 
     async def run_once(self, manual: bool, max_attempts: Optional[int] = None) -> None:
         async with self.download_lock:
-            self.logger.info("Downloading wallpaper")
+            self.logger.info("Picking next wallpaper")
+
+            # Maybe pick from favorites instead of downloading
+            favorite_path = self._pick_favorite()
+            if favorite_path is not None:
+                await asyncio.to_thread(set_wallpaper, favorite_path)
+                self.state.last_path = str(favorite_path)
+                # last_sha stays unchanged — the file is already known
+                if not (manual and self.state.paused):
+                    touch_next_run(self.state, self.config.interval_minutes)
+                save_state(self.state)
+                self.logger.info("Wallpaper from favorites: %s", favorite_path)
+                return
+
+            # Otherwise download from Unsplash
+            self.logger.info("Downloading wallpaper from Unsplash")
             path, sha, photo_id = await self.download_with_retries(max_attempts)
             await asyncio.to_thread(set_wallpaper, path)
 
             self.state.last_path = str(path)
+            self.state.last_sha = sha
             self.state.history = (self.state.history + [sha])[-20:]
             if photo_id:
                 self.state.photo_ids = (self.state.photo_ids + [photo_id])[-50:]
@@ -122,8 +139,49 @@ class WallpaperDaemon:
                 touch_next_run(self.state, self.config.interval_minutes)
             save_state(self.state)
 
-            await asyncio.to_thread(prune_cache, images_dir(), self.config.cache_size)
+            protected = self._favorite_file_set()
+            await asyncio.to_thread(prune_cache, images_dir(), self.config.cache_size, protected)
             self.logger.info("Wallpaper updated: %s", path)
+
+    def _pick_favorite(self) -> Optional[Path]:
+        """Randomly pick a wallpaper from the upvoted favorites pool.
+
+        Returns a Path if one was selected, or None to proceed with download.
+        """
+        prob = self.config.favorite_probability
+        if prob <= 0.0:
+            return None
+        if not self.state.favorites:
+            return None
+        if random.random() > prob:
+            return None
+
+        # Filter to favorites whose files still exist and are not blacklisted
+        blacklist_set = set(self.state.blacklist)
+        eligible = [
+            fav
+            for fav in self.state.favorites
+            if fav.get("sha") not in blacklist_set
+        ]
+        if not eligible:
+            return None
+
+        # Check which files actually exist on disk
+        valid: list[tuple[Dict[str, str], Path]] = []
+        for fav in eligible:
+            p = Path(fav["filepath"])
+            if p.is_file():
+                valid.append((fav, p))
+        if not valid:
+            return None
+
+        chosen_fav, chosen_path = random.choice(valid)
+        self.logger.info("Picked favorite wallpaper: %s", chosen_fav.get("sha", "")[:12])
+        return chosen_path
+
+    def _favorite_file_set(self) -> Set[Path]:
+        """Return the set of file paths for upvoted favorites."""
+        return {Path(fav["filepath"]).resolve() for fav in self.state.favorites if fav.get("filepath")}
 
     async def download_with_retries(
         self, max_attempts: Optional[int] = None
@@ -145,6 +203,9 @@ class WallpaperDaemon:
 
     async def download_unique(self) -> tuple[Path, str, Optional[str]]:
         assert self.session is not None
+
+        blacklist_set = set(self.state.blacklist)
+
         attempts = 0
         while attempts < 5:
             attempts += 1
@@ -152,8 +213,15 @@ class WallpaperDaemon:
                 self.session, self.config, self.state, self.logger
             )
             sha = hashlib.sha256(data).hexdigest()
+
+            # Reject duplicates and blacklisted images
             if sha in set(self.state.history[-20:]):
                 self.logger.info("Duplicate image detected; retrying")
+                await asyncio.sleep(0)
+                continue
+            if sha in blacklist_set:
+                self.logger.info("Blacklisted image detected; retrying")
+                await asyncio.sleep(0)
                 continue
 
             filename = self._filename(sha)
@@ -184,12 +252,12 @@ class WallpaperDaemon:
 
             cmd = request.get("cmd")
             if cmd == "status":
-                await self._send(writer, ok=True, message="status", state=self._state())
+                await self._send(writer, ok=True, message="status", state=self._status_dict())
             elif cmd == "next":
                 try:
                     await self.run_once(manual=True, max_attempts=5)
                     await self._send(
-                        writer, ok=True, message="changed", state=self._state()
+                        writer, ok=True, message="changed", state=self._status_dict()
                     )
                 except Exception as exc:
                     await self._send(
@@ -198,12 +266,12 @@ class WallpaperDaemon:
             elif cmd == "pause":
                 self.state.paused = True
                 save_state(self.state)
-                await self._send(writer, ok=True, message="paused", state=self._state())
+                await self._send(writer, ok=True, message="paused", state=self._status_dict())
             elif cmd == "resume":
                 self.state.paused = False
                 touch_next_run(self.state, self.config.interval_minutes)
                 save_state(self.state)
-                await self._send(writer, ok=True, message="resumed", state=self._state())
+                await self._send(writer, ok=True, message="resumed", state=self._status_dict())
             elif cmd == "config":
                 await self._send(
                     writer,
@@ -211,6 +279,10 @@ class WallpaperDaemon:
                     message="config",
                     state={"config_path": str(config_path()), "config": self.config.to_dict()},
                 )
+            elif cmd == "upvote":
+                await self._handle_upvote(writer)
+            elif cmd == "downvote":
+                await self._handle_downvote(writer)
             else:
                 await self._send(writer, ok=False, message="Unknown command")
         except Exception as exc:
@@ -220,16 +292,73 @@ class WallpaperDaemon:
             writer.close()
             await writer.wait_closed()
 
+    async def _handle_upvote(self, writer: asyncio.StreamWriter) -> None:
+        sha = self.state.last_sha
+        last_path = self.state.last_path
+        if not sha or not last_path:
+            await self._send(writer, ok=False, message="No current wallpaper to upvote")
+            return
+
+        # Check if already favorited
+        if any(fav.get("sha") == sha for fav in self.state.favorites):
+            await self._send(
+                writer, ok=True, message="already upvoted", state=self._status_dict()
+            )
+            return
+
+        self.state.favorites.append(
+            {
+                "sha": sha,
+                "filepath": last_path,
+                "added_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        # Remove from blacklist if it was there
+        self.state.blacklist = [h for h in self.state.blacklist if h != sha]
+        save_state(self.state)
+        self.logger.info("Upvoted wallpaper: %s", sha[:12])
+        await self._send(writer, ok=True, message="upvoted", state=self._status_dict())
+
+    async def _handle_downvote(self, writer: asyncio.StreamWriter) -> None:
+        sha = self.state.last_sha
+        if not sha:
+            await self._send(writer, ok=False, message="No current wallpaper to downvote")
+            return
+
+        # Add to blacklist
+        if sha not in self.state.blacklist:
+            self.state.blacklist.append(sha)
+
+        # Remove from favorites if present
+        self.state.favorites = [fav for fav in self.state.favorites if fav.get("sha") != sha]
+
+        save_state(self.state)
+        self.logger.info("Downvoted wallpaper: %s", sha[:12])
+
+        # Trigger next wallpaper immediately
+        try:
+            await self.run_once(manual=True, max_attempts=5)
+            await self._send(
+                writer, ok=True, message="downvoted, skipping to next", state=self._status_dict()
+            )
+        except Exception as exc:
+            await self._send(
+                writer, ok=False, message=f"downvoted but next failed: {exc}"
+            )
+
     async def _send(self, writer: asyncio.StreamWriter, **payload: Any) -> None:
         data = json.dumps(payload) + "\n"
         writer.write(data.encode("utf-8"))
         await writer.drain()
 
-    def _state(self) -> Dict[str, Any]:
+    def _status_dict(self) -> Dict[str, Any]:
         return {
             "paused": self.state.paused,
             "next_run": self.state.next_run,
             "last_path": self.state.last_path,
+            "last_sha": self.state.last_sha[:16] if self.state.last_sha else None,
+            "favorites_count": len(self.state.favorites),
+            "blacklist_count": len(self.state.blacklist),
         }
 
     def _socket_in_use(self, path: Path) -> bool:

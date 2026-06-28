@@ -32,6 +32,7 @@ class Config:
     cache_size: int = 20
     use_official_api: bool = False
     unsplash_access_key: Optional[str] = None
+    favorite_probability: float = 0.3
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -42,6 +43,7 @@ class Config:
             "cache_size": self.cache_size,
             "use_official_api": self.use_official_api,
             "unsplash_access_key": self.unsplash_access_key,
+            "favorite_probability": self.favorite_probability,
         }
 
 
@@ -59,6 +61,15 @@ def _require_bool(name: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{name} must be a boolean")
     return value
+
+
+def _require_float(name: str, value: Any) -> float:
+    if not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} must be a number")
+    val = float(value)
+    if val < 0.0 or val > 1.0:
+        raise ConfigError(f"{name} must be between 0.0 and 1.0")
+    return val
 
 
 def _require_str_list(name: str, value: Any) -> List[str]:
@@ -95,6 +106,8 @@ def load_config(path: Optional[Path] = None) -> Config:
         if val is not None and not isinstance(val, str):
             raise ConfigError("unsplash_access_key must be a string or null")
         cfg.unsplash_access_key = val
+    if "favorite_probability" in data:
+        cfg.favorite_probability = _require_float("favorite_probability", data["favorite_probability"])
 
     if cfg.interval_minutes < 10:
         raise ConfigError("interval_minutes must be >= 10")

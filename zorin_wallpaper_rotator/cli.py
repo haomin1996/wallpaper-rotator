@@ -25,6 +25,9 @@ def main() -> None:
     sub.add_parser("resume")
     sub.add_parser("config")
     sub.add_parser("daemon")
+    sub.add_parser("upvote")
+    sub.add_parser("downvote")
+    sub.add_parser("tray")
 
     args = parser.parse_args()
 
@@ -42,10 +45,19 @@ def main() -> None:
     if args.command == "status":
         response = send_command("status")
         if response:
-            next_run = response.get("state", {}).get("next_run")
-            paused = response.get("state", {}).get("paused")
-            print(f"Running: yes (paused={paused})")
+            s = response.get("state", {})
+            next_run = s.get("next_run")
+            paused = s.get("paused")
+            fav_count = s.get("favorites_count", 0)
+            bl_count = s.get("blacklist_count", 0)
+            last_path = s.get("last_path")
+            print(f"Running: yes")
+            print(f"Paused:  {paused}")
             print(f"Next change: {next_run}")
+            print(f"Favorites:   {fav_count}")
+            print(f"Blacklisted: {bl_count}")
+            if last_path:
+                print(f"Current: {last_path}")
             return
 
         active = systemctl(["is-active", SERVICE_NAME], check=False, capture=True)
@@ -71,6 +83,13 @@ def main() -> None:
         print("Daemon not running; showing local config.")
         return
 
+    if args.command == "tray":
+        from .tray import run_tray
+
+        run_tray()
+        return
+
+    # Commands sent directly to the daemon via socket
     response = send_command(args.command)
     if not response:
         print("Daemon not running.")

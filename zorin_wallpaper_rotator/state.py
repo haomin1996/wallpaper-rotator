@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +14,9 @@ class State:
     history: List[str] = field(default_factory=list)
     photo_ids: List[str] = field(default_factory=list)
     last_path: Optional[str] = None
+    last_sha: Optional[str] = None
+    blacklist: List[str] = field(default_factory=list)
+    favorites: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -22,6 +25,9 @@ class State:
             "history": self.history,
             "photo_ids": self.photo_ids,
             "last_path": self.last_path,
+            "last_sha": self.last_sha,
+            "blacklist": self.blacklist,
+            "favorites": self.favorites,
         }
 
 
@@ -47,6 +53,9 @@ def load_state(path: Optional[Path] = None) -> State:
         history=list(data.get("history", [])),
         photo_ids=list(data.get("photo_ids", [])),
         last_path=data.get("last_path"),
+        last_sha=data.get("last_sha"),
+        blacklist=list(data.get("blacklist", [])),
+        favorites=list(data.get("favorites", [])),
     )
 
 
@@ -56,8 +65,6 @@ def save_state(state: State, path: Optional[Path] = None) -> None:
 
 
 def touch_next_run(state: State, minutes: int) -> None:
-    from datetime import timedelta
-
     next_time = datetime.now(timezone.utc) + timedelta(minutes=minutes)
     state.next_run = next_time.isoformat()
 
